@@ -1,10 +1,9 @@
 import json
 import math
 import os
-import random
 import re
 import time
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple
 from urllib.parse import urljoin
@@ -16,11 +15,10 @@ from playwright.sync_api import sync_playwright
 # ==========================================
 # CONFIGURATION UTILISATEUR
 # ==========================================
-MIN_PRICE = 650          # Loyer minimum (€)
-MAX_PRICE = 1150         # Loyer maximum (€) - marge autour de 1000 €
-MAX_DISTANCE_KM = 2.5    # Distance max à vol d'oiseau de BUas (~8-10 min à vélo)
-REQUIRE_FURNISHED = True # True = uniquement meublé ("furnished" / "gemeubileerd")
-CHECK_INTERVAL_MIN = 10  # Vérification toutes les 10 minutes
+MIN_PRICE = 650           # Loyer minimum (€)
+MAX_PRICE = 1150          # Loyer maximum (€) - marge autour de 1000 €
+MAX_DISTANCE_KM = 2.5     # Distance max à vol d'oiseau de BUas (~8-10 min à vélo)
+REQUIRE_FURNISHED = True  # True = uniquement meublé ("furnished" / "gemeubileerd")
 
 # Coordonnées de BUas (Mgr. Hopmansstraat 2, 4817 JS Breda - Brabantpark)
 BUAS_COORDS = (51.5914, 4.7931)
@@ -32,6 +30,15 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
 SEEN_FILE = Path("seen_listings.json")
 GEOCACHE_FILE = Path("geocode_cache.json")
+
+HTTP_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "en-US,en;q=0.9,nl;q=0.8",
+}
 
 
 @dataclass
@@ -102,7 +109,7 @@ def geocode_breda(address: str, cache: dict) -> Optional[Tuple[float, float]]:
             save_json(GEOCACHE_FILE, cache)
             return coords
     except Exception as e:
-        print(f"[Géocodage] Erreur pour '{clean_query}': {e}")
+        print(f"[Géocodage] Erreur pour '{clean_query}': {e}", flush=True)
 
     cache[clean_query] = None
     save_json(GEOCACHE_FILE, cache)
@@ -111,7 +118,6 @@ def geocode_breda(address: str, cache: dict) -> Optional[Tuple[float, float]]:
 
 def is_furnished(text: str) -> bool:
     low = text.lower()
-    # "unfurnished" contient "furnished", donc on l'exclut explicitement
     if "unfurnished" in low or "niet gemeubileerd" in low or "kaal" in low:
         return False
     return any(kw in low for kw in ("furnished", "gemeubileerd", "meublé"))
@@ -122,24 +128,40 @@ def is_studio(text: str) -> bool:
 
 
 # ==========================================
-# SCRAPERS (PARARIUS & KAMERNET)
+# RÉCUPÉRATION HTML (PLAYWRIGHT + REPLI HTTP)
 # ==========================================
-def fetch_html(page, url: str, wait_ms: int = 3500) -> str:
+def fetch_html_playwright(page, url: str, wait_ms: int = 3500) -> str:
     try:
-        page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        page.goto(url, wait_until="domcontentloaded", timeout=25000)
         page.wait_for_timeout(wait_ms)
         return page.content()
     except Exception as e:
-        print(f"[Scraper] Impossible de charger {url}: {e}")
+        print(f"[Playwright] Échec sur {url}: {e}", flush=True)
         return ""
 
 
-def scrape_pararius(page) -> List[Listing]:
-    url = "https://www.pararius.com/apartments/breda"
-    html = fetch_html(page, url)
-    if not html:
-        return []
+def fetch_html_http(url: str) -> str:
+    try:
+        resp = requests.get(url, headers=HTTP_HEADERS, timeout=20)
+        resp.raise_for_status()
+        return resp.text
+    except Exception as e:
+        print(f"[HTTP] Échec sur {url}: {e}", flush=True)
+        return ""
 
+
+def get_page_html(page, url: str, wait_ms: int = 3500) -> str:
+    html = fetch_html_playwright(page, url, wait_ms=wait_ms)
+    if html:
+        return html
+    print(f"[Repli HTTP] Tentative directe sur {url}...", flush=True)
+    return fetch_html_http(url)
+
+
+# ==========================================
+# SCRAPERS (PARARIUS & KAMERNET)
+# ==========================================
+def parse_pararius_html(html: str) -> List[Listing]:
     soup = BeautifulSoup(html, "html.parser")
     results: List[Listing] = []
 
@@ -176,20 +198,14 @@ def scrape_pararius(page) -> List[Listing]:
     return results
 
 
-def scrape_kamernet(page) -> List[Listing]:
-    url = "https://kamernet.nl/en/for-rent/studio-breda"
-    html = fetch_html(page, url, wait_ms=4500)
-    if not html:
-        return []
-
+def parse_kamernet_html(html: str, base_url: str) -> List[Listing]:
     soup = BeautifulSoup(html, "html.parser")
     results: List[Listing] = []
     seen_urls = set()
 
-    # Cible les liens d'annonces de studios à Breda (résistant aux changements de classes CSS)
     for link_el in soup.select('a[href*="/for-rent/studio-breda/"]'):
         href = urljoin("https://kamernet.nl", link_el["href"].split("?")[0])
-        if href in seen_urls or href.rstrip("/") == url.rstrip("/"):
+        if href in seen_urls or href.rstrip("/") == base_url.rstrip("/"):
             continue
 
         card = link_el.find_parent(["article", "div"])
@@ -200,7 +216,6 @@ def scrape_kamernet(page) -> List[Listing]:
             continue
 
         seen_urls.add(href)
-        # Extrait le nom de la rue depuis l'URL ou le titre
         slug_parts = [p for p in href.split("/") if p]
         street_guess = slug_parts[-2].replace("-", " ").title() if len(slug_parts) >= 2 else "Breda"
         title = link_el.get_text(" ", strip=True) or f"Studio {street_guess}"
@@ -234,15 +249,15 @@ def send_notifications(listing: Listing):
         f"**Lien :** {listing.url}"
     )
 
-    print("\n" + "=" * 50)
-    print(msg.replace("**", ""))
-    print("=" * 50)
+    print("\n" + "=" * 50, flush=True)
+    print(msg.replace("**", ""), flush=True)
+    print("=" * 50, flush=True)
 
     if DISCORD_WEBHOOK_URL:
         try:
             requests.post(DISCORD_WEBHOOK_URL, json={"content": msg}, timeout=10)
         except Exception as e:
-            print(f"[Discord] Erreur d'envoi: {e}")
+            print(f"[Discord] Erreur d'envoi: {e}", flush=True)
 
     if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
         try:
@@ -256,71 +271,74 @@ def send_notifications(listing: Listing):
                 timeout=10,
             )
         except Exception as e:
-            print(f"[Telegram] Erreur d'envoi: {e}")
+            print(f"[Telegram] Erreur d'envoi: {e}", flush=True)
 
 
 # ==========================================
-# BOUCLE PRINCIPALE
+# EXÉCUTION UNIQUE
 # ==========================================
 def run_check():
     seen_urls = set(load_json(SEEN_FILE, []))
     geocache = load_json(GEOCACHE_FILE, {})
     all_listings: List[Listing] = []
 
+    pararius_url = "https://www.pararius.com/apartments/breda"
+    kamernet_url = "https://kamernet.nl/en/for-rent/studio-breda"
+
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
-            ),
+            user_agent=HTTP_HEADERS["User-Agent"],
             locale="en-US",
         )
         page = context.new_page()
 
-        print(f"[{time.strftime('%H:%M:%S')}] Scan de Pararius et Kamernet...")
-        all_listings.extend(scrape_pararius(page))
-        all_listings.extend(scrape_kamernet(page))
+        print(f"[{time.strftime('%H:%M:%S')}] Scan de Pararius...", flush=True)
+        html_pararius = get_page_html(page, pararius_url, wait_ms=3000)
+        pararius_items = parse_pararius_html(html_pararius) if html_pararius else []
+        print(f"[{time.strftime('%H:%M:%S')}] Pararius : {len(pararius_items)} studio(s) détecté(s).", flush=True)
+
+        print(f"[{time.strftime('%H:%M:%S')}] Scan de Kamernet...", flush=True)
+        html_kamernet = get_page_html(page, kamernet_url, wait_ms=4000)
+        kamernet_items = parse_kamernet_html(html_kamernet, kamernet_url) if html_kamernet else []
+        print(f"[{time.strftime('%H:%M:%S')}] Kamernet : {len(kamernet_items)} studio(s) détecté(s).", flush=True)
+
         browser.close()
+
+    all_listings.extend(pararius_items)
+    all_listings.extend(kamernet_items)
 
     new_matches = 0
     for listing in all_listings:
         if listing.url in seen_urls:
             continue
 
-        # Filtre prix
         if not (MIN_PRICE <= listing.price <= MAX_PRICE):
             continue
 
-        # Filtre meublé
         if REQUIRE_FURNISHED and not listing.furnished:
             continue
 
-        # Filtre distance par rapport à BUas
         coords = geocode_breda(listing.address, geocache)
         if coords:
             listing.distance_km = haversine_km(BUAS_COORDS, coords)
             if listing.distance_km > MAX_DISTANCE_KM:
                 continue
 
-        # Annonce valide et nouvelle
         seen_urls.add(listing.url)
         new_matches += 1
         send_notifications(listing)
 
     save_json(SEEN_FILE, sorted(seen_urls))
-    print(f"[{time.strftime('%H:%M:%S')}] Terminé ({len(all_listings)} scannés, {new_matches} nouveau(x) match(s)).")
+    print(
+        f"[{time.strftime('%H:%M:%S')}] Terminé ({len(all_listings)} scannés, {new_matches} nouveau(x) match(s)).",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":
-    print(f"Bot démarré | Budget: {MIN_PRICE}-{MAX_PRICE} € | Max {MAX_DISTANCE_KM} km de BUas")
-    while True:
-        try:
-            run_check()
-        except Exception as e:
-            print(f"[Erreur globale] {e}")
-
-        # Ajoute un léger délai aléatoire pour éviter les blocages anti-bot
-        sleep_seconds = CHECK_INTERVAL_MIN * 60 + random.randint(10, 60)
-        time.sleep(sleep_seconds)
+    print(
+        f"Bot démarré (passe unique) | Budget: {MIN_PRICE}-{MAX_PRICE} € | Max {MAX_DISTANCE_KM} km de BUas",
+        flush=True,
+    )
+    run_check()
